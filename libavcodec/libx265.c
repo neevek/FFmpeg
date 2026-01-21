@@ -25,10 +25,13 @@
 #endif
 
 #include <x265.h>
+#include <errno.h>
 #include <float.h>
+#include <stdio.h>
 
 #include "libavutil/avassert.h"
 #include "libavutil/buffer.h"
+#include "libavutil/file_open.h"
 #include "libavutil/internal.h"
 #include "libavutil/mastering_display_metadata.h"
 #include "libavutil/mem.h"
@@ -49,6 +52,9 @@
 #else
 #define FF_X265_MAX_LAYERS 1
 #endif
+#define FF_DOVI_RPU_MAX_SIZE 1024
+#define FF_DOVI_RPU_START_CODE 0x00000001
+#define FF_DOVI_RPU_START_CODE_BYTES 4
 
 typedef struct ReorderedData {
     int64_t duration;
@@ -78,6 +84,10 @@ typedef struct libx265Context {
     int sei_data_size;
     int udu_sei;
     int a53_cc;
+    char *dolby_vision_rpu;
+    FILE *dolby_vision_rpu_file;
+    int dolby_vision_rpu_first;
+    int64_t dolby_vision_rpu_frame;
 
     ReorderedData *rd;
     int         nb_rd;
@@ -140,12 +150,22 @@ static void rd_release(libx265Context *ctx, int idx)
     memset(&ctx->rd[idx], 0, sizeof(ctx->rd[idx]));
 }
 
+static void libx265_cleanup_dovi_rpu(libx265Context *ctx)
+{
+    if (ctx->dolby_vision_rpu_file) {
+        fclose(ctx->dolby_vision_rpu_file);
+        ctx->dolby_vision_rpu_file = NULL;
+    }
+    av_freep(&ctx->dolby_vision_rpu);
+}
+
 static av_cold int libx265_encode_close(AVCodecContext *avctx)
 {
     libx265Context *ctx = avctx->priv_data;
 
     ctx->api->param_free(ctx->params);
     av_freep(&ctx->sei_data);
+    libx265_cleanup_dovi_rpu(ctx);
 
     for (int i = 0; i < ctx->nb_rd; i++)
         rd_release(ctx, i);
@@ -158,6 +178,92 @@ static av_cold int libx265_encode_close(AVCodecContext *avctx)
 
     return 0;
 }
+
+#if X265_BUILD >= 167
+static int libx265_read_dovi_rpu(libx265Context *ctx, AVCodecContext *avctx,
+                                 x265_picture *pic)
+{
+    uint8_t byte_val;
+    uint32_t code = 0;
+    int bytes_read = 0;
+
+    if (!ctx->dolby_vision_rpu_file)
+        return 0;
+
+    pic->rpu.payloadSize = 0;
+    pic->rpu.payload = av_malloc(FF_DOVI_RPU_MAX_SIZE);
+    if (!pic->rpu.payload)
+        return AVERROR(ENOMEM);
+
+    if (ctx->dolby_vision_rpu_first) {
+        while (bytes_read < FF_DOVI_RPU_START_CODE_BYTES &&
+               fread(&byte_val, sizeof(uint8_t), 1, ctx->dolby_vision_rpu_file)) {
+            code = (code << 8) | byte_val;
+            bytes_read++;
+        }
+
+        if (bytes_read < FF_DOVI_RPU_START_CODE_BYTES) {
+            av_log(avctx, AV_LOG_ERROR,
+                   "Dolby Vision RPU file ended before frame %"PRId64"\n",
+                   ctx->dolby_vision_rpu_frame);
+            return AVERROR_EOF;
+        }
+
+        if (code != FF_DOVI_RPU_START_CODE) {
+            av_log(avctx, AV_LOG_ERROR,
+                   "Invalid Dolby Vision RPU startcode at frame %"PRId64"\n",
+                   ctx->dolby_vision_rpu_frame);
+            return AVERROR_INVALIDDATA;
+        }
+
+        ctx->dolby_vision_rpu_first = 0;
+    }
+
+    bytes_read = 0;
+    while (fread(&byte_val, sizeof(uint8_t), 1, ctx->dolby_vision_rpu_file)) {
+        code = (code << 8) | byte_val;
+        if (bytes_read++ < 3)
+            continue;
+
+        if (bytes_read >= FF_DOVI_RPU_MAX_SIZE) {
+            av_log(avctx, AV_LOG_ERROR,
+                   "Invalid Dolby Vision RPU size at frame %"PRId64"\n",
+                   ctx->dolby_vision_rpu_frame);
+            return AVERROR_INVALIDDATA;
+        }
+
+        if (code != FF_DOVI_RPU_START_CODE)
+            pic->rpu.payload[pic->rpu.payloadSize++] = (code >> 24) & 0xFF;
+        else
+            goto done;
+    }
+
+    if (!bytes_read) {
+        av_log(avctx, AV_LOG_ERROR,
+               "Dolby Vision RPU file ended before frame %"PRId64"\n",
+               ctx->dolby_vision_rpu_frame);
+        return AVERROR_EOF;
+    }
+
+    {
+        int shift_bytes = FF_DOVI_RPU_START_CODE_BYTES - (bytes_read - pic->rpu.payloadSize);
+        int bytes_left = bytes_read - pic->rpu.payloadSize;
+        code = (code << shift_bytes * 8);
+        for (int i = 0; i < bytes_left; i++) {
+            pic->rpu.payload[pic->rpu.payloadSize++] = (code >> 24) & 0xFF;
+            code = (code << 8);
+        }
+    }
+
+done:
+    if (!pic->rpu.payloadSize)
+        av_log(avctx, AV_LOG_WARNING,
+               "Dolby Vision RPU not found for frame %"PRId64"\n",
+               ctx->dolby_vision_rpu_frame);
+    ctx->dolby_vision_rpu_frame++;
+    return 0;
+}
+#endif
 
 static av_cold int libx265_param_parse_float(AVCodecContext *avctx,
                                            const char *key, float value)
@@ -286,6 +392,7 @@ static av_cold int libx265_encode_init(AVCodecContext *avctx)
         return AVERROR(EINVAL);
     }
 
+    FF_DISABLE_DEPRECATION_WARNINGS
     ctx->params->frameNumThreads = avctx->thread_count;
     if (avctx->framerate.num > 0 && avctx->framerate.den > 0) {
         ctx->params->fpsNum      = avctx->framerate.num;
@@ -502,6 +609,22 @@ FF_ENABLE_DEPRECATION_WARNINGS
         while ((en = av_dict_iterate(ctx->x265_opts, en))) {
             int parse_ret;
 
+            if (!strcmp(en->key, "dolby-vision-rpu")) {
+#if X265_BUILD >= 167
+                if (!ctx->dolby_vision_rpu)
+                    ctx->dolby_vision_rpu = av_strdup(en->value);
+                else if (strcmp(ctx->dolby_vision_rpu, en->value))
+                    av_log(avctx, AV_LOG_WARNING,
+                           "Ignoring duplicate dolby-vision-rpu value \"%s\"\n",
+                           en->value);
+#else
+                av_log(avctx, AV_LOG_ERROR,
+                       "dolby-vision-rpu requires libx265 build >= 167.\n");
+                return AVERROR(ENOTSUP);
+#endif
+                continue;
+            }
+
             // ignore forced alpha option. The pixel format is all we need.
             if (!strncmp(en->key, "alpha", 5)) {
                 if (desc->nb_components == 4) {
@@ -531,6 +654,33 @@ FF_ENABLE_DEPRECATION_WARNINGS
         }
     }
 
+#if X265_BUILD >= 167
+    if (ctx->dolby_vision_rpu) {
+        ctx->dolby_vision_rpu_file = avpriv_fopen_utf8(ctx->dolby_vision_rpu, "rb");
+        if (!ctx->dolby_vision_rpu_file) {
+            av_log(avctx, AV_LOG_ERROR,
+                   "Could not open Dolby Vision RPU file: %s\n",
+                   ctx->dolby_vision_rpu);
+            return AVERROR(errno ? errno : EINVAL);
+        }
+        ctx->dolby_vision_rpu_first = 1;
+        ctx->dolby_vision_rpu_frame = 0;
+    }
+#endif
+
+    if (avctx->flags & AV_CODEC_FLAG_PASS1) {
+        if (ctx->api->param_parse(ctx->params, "pass", "1") == X265_PARAM_BAD_VALUE) {
+            av_log(avctx, AV_LOG_ERROR, "Invalid value for param \"pass\".\n");
+            ret = AVERROR(EINVAL);
+            goto fail_dovi_rpu;
+        }
+    } else if (avctx->flags & AV_CODEC_FLAG_PASS2) {
+        if (ctx->api->param_parse(ctx->params, "pass", "2") == X265_PARAM_BAD_VALUE) {
+            av_log(avctx, AV_LOG_ERROR, "Invalid value for param \"pass\".\n");
+            ret = AVERROR(EINVAL);
+            goto fail_dovi_rpu;
+        }
+    }
     if (ctx->params->rc.vbvBufferSize && avctx->rc_initial_buffer_occupancy > 1000 &&
         ctx->params->rc.vbvBufferInit == 0.9) {
         ctx->params->rc.vbvBufferInit = (float)avctx->rc_initial_buffer_occupancy / 1000;
@@ -544,23 +694,38 @@ FF_ENABLE_DEPRECATION_WARNINGS
             for (i = 0; x265_profile_names[i]; i++)
                 av_log(avctx, AV_LOG_INFO, " %s", x265_profile_names[i]);
             av_log(avctx, AV_LOG_INFO, "\n");
-            return AVERROR(EINVAL);
+            ret = AVERROR(EINVAL);
+            goto fail_dovi_rpu;
         }
     }
 
 #if X265_BUILD >= 167
-    ctx->dovi.logctx = avctx;
-    if ((ret = ff_dovi_configure(&ctx->dovi, avctx)) < 0)
-        return ret;
-    ctx->params->dolbyProfile = ctx->dovi.cfg.dv_profile * 10 +
-                                ctx->dovi.cfg.dv_bl_signal_compatibility_id;
+    if (ctx->dolby_vision_rpu) {
+        if (ctx->dovi.enable) {
+            av_log(avctx, AV_LOG_WARNING,
+                   "dolby-vision-rpu set; ignoring generated Dolby Vision metadata\n");
+        }
+        if (!ctx->params->dolbyProfile) {
+            av_log(avctx, AV_LOG_ERROR,
+                   "dolby-vision-rpu requires dolby-vision-profile to be set.\n");
+            ret = AVERROR(EINVAL);
+            goto fail_dovi_rpu;
+        }
+    } else {
+        ctx->dovi.logctx = avctx;
+        if ((ret = ff_dovi_configure(&ctx->dovi, avctx)) < 0)
+            goto fail_dovi_rpu;
+        ctx->params->dolbyProfile = ctx->dovi.cfg.dv_profile * 10 +
+                                    ctx->dovi.cfg.dv_bl_signal_compatibility_id;
+    }
 #endif
 
 #if X265_BUILD >= 210 && FF_X265_MAX_LAYERS > 1
     if (desc->flags & AV_PIX_FMT_FLAG_ALPHA) {
         if (ctx->api->param_parse(ctx->params, "alpha", "1") < 0) {
             av_log(avctx, AV_LOG_ERROR, "Loaded libx265 does not support alpha layer encoding.\n");
-            return AVERROR(ENOTSUP);
+            ret = AVERROR(ENOTSUP);
+            goto fail_dovi_rpu;
         }
     }
 #endif
@@ -596,6 +761,10 @@ FF_ENABLE_DEPRECATION_WARNINGS
     }
 
     return 0;
+
+fail_dovi_rpu:
+    libx265_cleanup_dovi_rpu(ctx);
+    return ret;
 }
 
 static av_cold int libx265_encode_set_roi(libx265Context *ctx, const AVFrame *frame, x265_picture* pic)
@@ -810,21 +979,29 @@ static int libx265_encode_frame(AVCodecContext *avctx, AVPacket *pkt,
         }
 
 #if X265_BUILD >= 167
-        sd = av_frame_get_side_data(pic, AV_FRAME_DATA_DOVI_METADATA);
-        if (ctx->dovi.cfg.dv_profile && sd) {
-            const AVDOVIMetadata *metadata = (const AVDOVIMetadata *)sd->data;
-            ret = ff_dovi_rpu_generate(&ctx->dovi, metadata, FF_DOVI_WRAP_NAL,
-                                       &x265pic.rpu.payload,
-                                       &x265pic.rpu.payloadSize);
+        if (ctx->dolby_vision_rpu_file) {
+            ret = libx265_read_dovi_rpu(ctx, avctx, &x265pic);
             if (ret < 0) {
                 free_picture(ctx, &x265pic);
                 return ret;
             }
-        } else if (ctx->dovi.cfg.dv_profile) {
-            av_log(avctx, AV_LOG_ERROR, "Dolby Vision enabled, but received frame "
-                   "without AV_FRAME_DATA_DOVI_METADATA");
-            free_picture(ctx, &x265pic);
-            return AVERROR_INVALIDDATA;
+        } else {
+            sd = av_frame_get_side_data(pic, AV_FRAME_DATA_DOVI_METADATA);
+            if (ctx->dovi.cfg.dv_profile && sd) {
+                const AVDOVIMetadata *metadata = (const AVDOVIMetadata *)sd->data;
+                ret = ff_dovi_rpu_generate(&ctx->dovi, metadata, FF_DOVI_WRAP_NAL,
+                                           &x265pic.rpu.payload,
+                                           &x265pic.rpu.payloadSize);
+                if (ret < 0) {
+                    free_picture(ctx, &x265pic);
+                    return ret;
+                }
+            } else if (ctx->dovi.cfg.dv_profile) {
+                av_log(avctx, AV_LOG_ERROR, "Dolby Vision enabled, but received frame "
+                       "without AV_FRAME_DATA_DOVI_METADATA");
+                free_picture(ctx, &x265pic);
+                return AVERROR_INVALIDDATA;
+            }
         }
 #endif
     }
@@ -1014,6 +1191,9 @@ static const AVOption options[] = {
     { "udu_sei",     "Use user data unregistered SEI if available",                                 OFFSET(udu_sei),   AV_OPT_TYPE_BOOL,   { .i64 = 0 }, 0, 1, VE },
     { "a53cc",       "Use A53 Closed Captions (if available)",                                      OFFSET(a53_cc),    AV_OPT_TYPE_BOOL,   { .i64 = 0 }, 0, 1, VE },
     { "x265-params", "set the x265 configuration using a :-separated list of key=value parameters", OFFSET(x265_opts), AV_OPT_TYPE_DICT,   { 0 }, 0, 0, VE },
+#if X265_BUILD >= 167
+    { "dolby-vision-rpu", "Path to a Dolby Vision RPU file to inject per frame",                    OFFSET(dolby_vision_rpu), AV_OPT_TYPE_STRING, { 0 }, 0, 0, VE },
+#endif
 #if X265_BUILD >= 167
     { "dolbyvision", "Enable Dolby Vision RPU coding", OFFSET(dovi.enable), AV_OPT_TYPE_BOOL, {.i64 = FF_DOVI_AUTOMATIC }, -1, 1, VE, .unit = "dovi" },
     {   "auto", NULL, 0, AV_OPT_TYPE_CONST, {.i64 = FF_DOVI_AUTOMATIC}, .flags = VE, .unit = "dovi" },
